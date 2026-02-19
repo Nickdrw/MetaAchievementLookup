@@ -1,0 +1,13 @@
+## Interface: 120001
+## Title: Meta Achievement Lookup
+## Notes: Look up which meta-achievements require a given child achievement.
+## Author: NickDrew
+## Version: 1.0.0
+## IconTexture: Interface/AddOns/MetaAchievementLookup/media/logo64x64.tga
+## Category: Achievements
+## SavedVariables: MetaAchievementLookup_GenDB
+## X-Curse-Project-ID: 1111111
+## X-Wago-ID: ggggg
+
+Data.lua
+Main.lua
