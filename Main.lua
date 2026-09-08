@@ -1,7 +1,7 @@
 ----------------------------------------------------------------------
 -- MetaAchievementLookup  –  Main.lua
--- /mal lookup <id>   — query the shipped reverse-index
--- /mal gendata       — (dev) scan all achievements, build reverse-index
+-- /mal lookup <id>   — query the current reverse-index
+-- /mal gendata       — refresh and export the reverse-index
 ----------------------------------------------------------------------
 
 local ADDON_NAME = "MetaAchievementLookup"
@@ -11,7 +11,9 @@ local PREFIX = "|cff00ccff[MAL]|r "
 local CRITERIA_TYPE_ACHIEVEMENT = 8
 
 -- Chunk size for the generator scan (achievements per frame)
-local SCAN_CHUNK = 200
+local SCAN_CHUNK = 25
+local scanRunning = false
+local RefreshLookupUI
 
 -- Convenience print
 local function Print(msg)
@@ -45,8 +47,10 @@ local function GetMetasForChain(achID)
     local result = {}
 
     -- Walk backwards through predecessors (including achID itself)
+    local visited = {}
     local current = achID
-    while current and current > 0 do
+    while current and current > 0 and not visited[current] do
+        visited[current] = true
         CollectMetas(data, current, seen, result)
         local prev = GetPreviousAchievement(current)
         if not prev or prev == current then break end
@@ -54,8 +58,10 @@ local function GetMetasForChain(achID)
     end
 
     -- Walk forwards through successors
+    visited = {}
     current = achID
-    while current and current > 0 do
+    while current and current > 0 and not visited[current] do
+        visited[current] = true
         local nxt = GetNextAchievement(current)
         if not nxt or nxt == current then break end
         CollectMetas(data, nxt, seen, result)
@@ -72,7 +78,7 @@ end
 local function DoLookup(input)
     local idStr = strtrim(input or "")
     local childID = tonumber(idStr)
-    if not childID then
+    if not childID or childID <= 0 or childID >= math.huge or childID % 1 ~= 0 then
         Print("Usage: /mal lookup <achievementID>")
         return
     end
@@ -87,7 +93,7 @@ local function DoLookup(input)
 
     local metas = GetMetasForChain(childID)
     if #metas == 0 then
-        Print("  (none found in shipped data)")
+        Print("  (none found in the current database)")
         return
     end
 
@@ -112,84 +118,112 @@ end
 local FinishGenData  -- forward declaration
 
 local function CollectAllAchievementIDs()
-    local ids = {}
-    local seen = {}
-
-    -- Walk every achievement category
-    local categories = GetCategoryList() or {}
-    for _, catID in ipairs(categories) do
-        local numAch = GetCategoryNumAchievements(catID, true) or 0  -- true = includeAll
-        for idx = 1, numAch do
-            local achID = GetAchievementInfo(catID, idx)
-            if achID and not seen[achID] then
-                seen[achID] = true
-                ids[#ids + 1] = achID
+    local ids, seen = {}, {}
+    local function Add(id)
+        if type(id) == "number" and id > 0 and not seen[id] then
+            seen[id] = true
+            ids[#ids + 1] = id
+        end
+    end
+    local function AddCategories(categories)
+        for _, catID in ipairs(categories or {}) do
+            local count = GetCategoryNumAchievements(catID, true) or 0
+            for index = 1, count do
+                Add(GetAchievementInfo(catID, index))
             end
         end
     end
-
-    -- Also walk guild categories
-    local guildCats = GetGuildCategoryList() or {}
-    for _, catID in ipairs(guildCats) do
-        local numAch = GetCategoryNumAchievements(catID, true) or 0
-        for idx = 1, numAch do
-            local achID = GetAchievementInfo(catID, idx)
-            if achID and not seen[achID] then
-                seen[achID] = true
-                ids[#ids + 1] = achID
-            end
-        end
+    AddCategories(GetCategoryList())
+    AddCategories(GetGuildCategoryList())
+    -- Keep hidden/legacy achievements from the shipped index in the scan.
+    for childID, parents in pairs(MetaAchievementLookup_Data or {}) do
+        Add(childID)
+        for _, parentID in ipairs(parents) do Add(parentID) end
     end
-
+    -- Category enumeration only exposes one tier of a progressive chain.
+    local cursor = 1
+    while cursor <= #ids do
+        Add(GetPreviousAchievement(ids[cursor]))
+        Add(GetNextAchievement(ids[cursor]))
+        cursor = cursor + 1
+    end
     table.sort(ids)
     return ids
 end
 
-local function DoGenData()
-    Print("Starting achievement scan...")
+local function DoGenData(quiet)
+    if scanRunning then
+        if not quiet then Print("An achievement scan is already running.") end
+        return
+    end
     local allIDs = CollectAllAchievementIDs()
     local total = #allIDs
     if total == 0 then
-        Print("No achievements found. Are you in-game?")
+        if not quiet then Print("No achievements found. Try again once logged in.") end
         return
     end
-    Print(format("Found %d unique achievements to scan.", total))
-
-    local reverseMap = {}   -- childID -> { metaID, ... }
-    local metaCount = 0     -- number of distinct meta-achievements found
-    local cursor = 1
-
+    scanRunning = true
+    if not quiet then Print(format("Scanning %d achievements...", total)) end
+    local reverseMap, scannedParents = {}, {}
+    local knownParents = {}
+    for _, parents in pairs(MetaAchievementLookup_Data or {}) do
+        for _, parentID in ipairs(parents) do knownParents[parentID] = true end
+    end
+    local cursor, metaCount = 1, 0
     local ticker
-    ticker = C_Timer.NewTicker(0, function()
-        local batchEnd = min(cursor + SCAN_CHUNK - 1, total)
+    ticker = C_Timer.NewTicker(0.02, function()
+        -- Achievement data is not needed during combat; resume afterwards.
+        if InCombatLockdown() then return end
+        local batchEnd = math.min(cursor + SCAN_CHUNK - 1, total)
         for i = cursor, batchEnd do
             local achID = allIDs[i]
-            local numCriteria = GetAchievementNumCriteria(achID) or 0
-            local isMeta = false
-            for ci = 1, numCriteria do
-                local ok, _, criteriaType, _,
-                      _, _, _, _, assetID =
-                      pcall(GetAchievementCriteriaInfo, achID, ci)
-                if ok and criteriaType == CRITERIA_TYPE_ACHIEVEMENT and assetID and assetID > 0 then
-                    if not reverseMap[assetID] then
-                        reverseMap[assetID] = {}
+            local _, name = GetAchievementInfo(achID)
+            if name then
+                local numCriteria = GetAchievementNumCriteria(achID)
+                -- A known meta returning no criteria can mean data is not ready.
+                -- Keep its fallback rather than erase it during login.
+                local children = {}
+                local complete = numCriteria ~= nil and (numCriteria > 0 or not knownParents[achID])
+                for ci = 1, numCriteria or 0 do
+                    local ok, description, criteriaType, _, _, _, _, _, assetID =
+                        pcall(GetAchievementCriteriaInfo, achID, ci)
+                    if not ok or description == nil then
+                        complete = false
+                    elseif criteriaType == CRITERIA_TYPE_ACHIEVEMENT and type(assetID) == "number" and assetID > 0 then
+                        children[assetID] = true
                     end
-                    reverseMap[assetID][#reverseMap[assetID] + 1] = achID
-                    isMeta = true
+                end
+                if complete then
+                    scannedParents[achID] = true
+                    local isMeta = false
+                    for childID in pairs(children) do
+                        reverseMap[childID] = reverseMap[childID] or {}
+                        table.insert(reverseMap[childID], achID)
+                        isMeta = true
+                    end
+                    if isMeta then metaCount = metaCount + 1 end
                 end
             end
-            if isMeta then metaCount = metaCount + 1 end
         end
-
-        -- Progress
-        if batchEnd % 500 < SCAN_CHUNK or batchEnd == total then
-            Print(format("  Scanned %d / %d achievements...", batchEnd, total))
-        end
-
         cursor = batchEnd + 1
         if cursor > total then
             ticker:Cancel()
-            FinishGenData(reverseMap, metaCount, total)
+            scanRunning = false
+            if not next(scannedParents) then
+                Print("Achievement data is unavailable; keeping the existing database. Try /mal gendata later.")
+                return
+            end
+            -- Retain fallback entries only for unavailable achievements. A successful
+            -- scan replaces that parent's old criteria, including removed links.
+            for childID, parents in pairs(MetaAchievementLookup_Data or {}) do
+                for _, parentID in ipairs(parents) do
+                    if not scannedParents[parentID] then
+                        reverseMap[childID] = reverseMap[childID] or {}
+                        table.insert(reverseMap[childID], parentID)
+                    end
+                end
+            end
+            FinishGenData(reverseMap, metaCount, total, quiet)
         end
     end)
 end
@@ -273,16 +307,18 @@ end
 -- Finish generation — format output and save to SavedVariables
 ----------------------------------------------------------------------
 
-FinishGenData = function(reverseMap, metaCount, totalScanned)
+FinishGenData = function(reverseMap, metaCount, totalScanned, quiet)
     -- Count children
     local childCount = 0
     for _ in pairs(reverseMap) do childCount = childCount + 1 end
 
+    MetaAchievementLookup_Data = reverseMap
+    MetaAchievementLookup_GenDB = reverseMap
+    if RefreshLookupUI then RefreshLookupUI() end
+    if quiet then return end
+
     Print(format("Scan complete.  %d achievements scanned.", totalScanned))
     Print(format("  %d meta-achievements found, mapping %d child achievements.", metaCount, childCount))
-
-    -- Store in SavedVariables so user can extract it
-    MetaAchievementLookup_GenDB = reverseMap
 
     -- Build the full Lua snippet
     local lines = {}
@@ -333,55 +369,107 @@ SlashCmdList["MAL"] = function(msg)
     else
         Print("Commands:")
         Print("  /mal lookup <achievementID>  — show meta-achievements containing this child")
-        Print("  /mal gendata                 — (dev) scan & generate reverse-index data")
+        Print("  /mal gendata                 — refresh & export reverse-index data")
     end
 end
 
 Print("Loaded. Type /mal for help.")
 
 ----------------------------------------------------------------------
--- D) Achievement frame integration  — "Required for" button + inline mini cards
---
---    Strategy: expand the achievement button's height so the ScrollBox
---    allocates room (no overlap). Pin the original textures to their
---    natural height so they don't stretch. Place the mini-card container
---    in the extra space below. Track by achievement ID so it survives
---    button-frame recycling on scroll.
+-- D) Achievement UI: addon-owned cards, without rebuilding Blizzard's list.
 ----------------------------------------------------------------------
 
-local MINI_ACH_HEIGHT = 50
-local PADDING         = 4
-local metaRowPool     = {}
-local metaContainer   = nil
-local activeButton    = nil
-local activeAchID     = nil
-local containerVisible = false
-local cachedContainerH = 0       -- container height for the active achievement
-local inLayoutUpdate   = false   -- guard against recursive FullUpdate
+local MINI_ACH_HEIGHT = 60
+local PADDING = 4
+local metaRowPool = {}
+local metaContainer
+local metaPanel
+local metaScroll
+local metaTooltip
+local activeAchID
+local panelContentHeight = 0
+local requiredButtons = setmetatable({}, { __mode = "k" })
+
+local function LayoutMetaPanel()
+    if not metaPanel then return end
+    local width = 420
+    local height = math.min(panelContentHeight + 92, 420)
+    metaPanel:ClearAllPoints()
+    metaPanel:SetPoint("TOPRIGHT", AchievementFrame, "BOTTOMRIGHT", 0, -8)
+    local scale = AchievementFrame:GetEffectiveScale() / metaPanel:GetEffectiveScale()
+    local below = (AchievementFrame:GetBottom() or 0) * scale - 16
+    if below >= 156 then height = math.min(height, below) end
+    metaPanel:SetWidth(width)
+    metaPanel:SetHeight(height)
+    metaContainer:SetWidth(width - 44)
+end
 
 local function CreateMetaContainer()
     if metaContainer then return metaContainer end
 
-    local c = CreateFrame("Frame", "MAL_MetaContainer", UIParent)
-    c:Hide()
-
-    local bg = c:CreateTexture(nil, "BACKGROUND")
-    bg:SetAllPoints()
-    bg:SetColorTexture(0.06, 0.06, 0.06, 0.92)
-
-    local topLine = c:CreateTexture(nil, "BORDER")
-    topLine:SetHeight(1)
-    topLine:SetPoint("TOPLEFT", 0, 0)
-    topLine:SetPoint("TOPRIGHT", 0, 0)
-    topLine:SetColorTexture(0.35, 0.35, 0.35, 0.8)
-
-    local botLine = c:CreateTexture(nil, "BORDER")
-    botLine:SetHeight(1)
-    botLine:SetPoint("BOTTOMLEFT", 0, 0)
-    botLine:SetPoint("BOTTOMRIGHT", 0, 0)
-    botLine:SetColorTexture(0.35, 0.35, 0.35, 0.8)
-
+    local panel = CreateFrame("Frame", "MAL_MetaPanel", AchievementFrame, "BackdropTemplate")
+    panel:SetSize(420, 240)
+    panel:SetClampedToScreen(true)
+    panel:SetFrameStrata("DIALOG")
+    panel:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 } })
+    panel:SetBackdropColor(0.035, 0.035, 0.045, 0.98)
+    panel:SetBackdropBorderColor(0.42, 0.36, 0.24, 1)
+    panel:EnableMouse(true)
+    panel:Hide()
+    tinsert(UISpecialFrames, "MAL_MetaPanel")
+    local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    local logo = panel:CreateTexture(nil, "ARTWORK")
+    logo:SetSize(28, 28)
+    logo:SetPoint("TOPLEFT", 12, -10)
+    logo:SetTexture("Interface\\AddOns\\MetaAchievementLookup\\media\\logo64x64.tga")
+    title:SetPoint("LEFT", logo, "RIGHT", 8, 0)
+    title:SetPoint("RIGHT", panel, "RIGHT", -34, 0)
+    title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
+    title:SetText("Meta Achievement Lookup")
+    title:SetTextColor(1, 0.82, 0.35)
+    local subtitle = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    subtitle:SetPoint("TOPLEFT", 14, -44)
+    subtitle:SetPoint("RIGHT", panel, "RIGHT", -14, 0)
+    subtitle:SetJustifyH("LEFT")
+    subtitle:SetWordWrap(false)
+    subtitle:SetTextColor(0.75, 0.73, 0.68)
+    panel.subtitle = subtitle
+    local rule = panel:CreateTexture(nil, "ARTWORK")
+    rule:SetPoint("TOPLEFT", 12, -64)
+    rule:SetPoint("TOPRIGHT", -12, -64)
+    rule:SetHeight(1)
+    rule:SetColorTexture(0.6, 0.46, 0.22, 0.45)
+    local footer = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    footer:SetPoint("BOTTOM", 0, 9)
+    footer:SetTextColor(0.6, 0.58, 0.53)
+    panel.footer = footer
+    local close = CreateFrame("Button", nil, panel, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -2, -2)
+    close:SetScript("OnClick", function() panel:Hide() end)
+    panel:SetScript("OnHide", function()
+        activeAchID = nil
+        if metaTooltip then metaTooltip:Hide() end
+    end)
+    metaScroll = CreateFrame("ScrollFrame", nil, panel, "UIPanelScrollFrameTemplate")
+    metaScroll:SetPoint("TOPLEFT", 10, -70)
+    metaScroll:SetPoint("BOTTOMRIGHT", -34, 26)
+    local c = CreateFrame("Frame", nil, metaScroll)
+    c:SetWidth(376)
+    metaScroll:SetScrollChild(c)
+    metaPanel = panel
     metaContainer = c
+    local elapsedSinceLayout = 0
+    panel:SetScript("OnUpdate", function(_, elapsed)
+        elapsedSinceLayout = elapsedSinceLayout + elapsed
+        if elapsedSinceLayout >= 0.2 then
+            elapsedSinceLayout = 0
+            LayoutMetaPanel()
+        end
+    end)
+    metaTooltip = CreateFrame("GameTooltip", "MAL_MetaTooltip", UIParent, "GameTooltipTemplate")
     return c
 end
 
@@ -392,11 +480,13 @@ local function GetMiniAchRow(index)
     local row = CreateFrame("Button", nil, c, "BackdropTemplate")
     row:SetHeight(MINI_ACH_HEIGHT)
     row:SetBackdrop({
-        bgFile   = "Interface\\AchievementFrame\\UI-Achievement-Parchment-Horizontal",
-        edgeFile = "Interface\\AchievementFrame\\UI-Achievement-WoodBorder",
+        bgFile   = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
         tile = false, edgeSize = 8,
         insets = { left = 4, right = 4, top = 4, bottom = 4 },
     })
+
+    row:SetBackdropBorderColor(0.22, 0.20, 0.16, 0.8)
 
     local iconFrame = CreateFrame("Frame", nil, row)
     iconFrame:SetSize(36, 36)
@@ -425,7 +515,7 @@ local function GetMiniAchRow(index)
     local name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     name:SetJustifyH("LEFT")
     name:SetPoint("TOPLEFT", iconFrame, "TOPRIGHT", 8, -2)
-    name:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    name:SetPoint("RIGHT", row, "RIGHT", -60, 0)
     name:SetWordWrap(false)
     row.name = name
 
@@ -449,20 +539,25 @@ local function GetMiniAchRow(index)
     row:SetScript("OnClick", function(self)
         local id = self.achievementID
         if id then
-            -- Don't call HideInlineMetaRows() here — hiding the parent
-            -- mid-click aborts this handler. The Init hook auto-cleans
-            -- when the new achievement appears.
-            OpenAchievementFrameToAchievement(id)
+            local openAchievement = ShowAchievementFrameForAchievement or OpenAchievementFrameToAchievement
+            if openAchievement then
+                openAchievement(id)
+            else
+                Print("Achievement navigation is unavailable in this client.")
+            end
         end
     end)
     row:SetScript("OnEnter", function(self)
         if self.achievementID then
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetAchievementByID(self.achievementID)
-            GameTooltip:Show()
+            local link = GetAchievementLink(self.achievementID)
+            if link then
+                metaTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                metaTooltip:SetHyperlink(link)
+                metaTooltip:Show()
+            end
         end
     end)
-    row:SetScript("OnLeave", GameTooltip_Hide)
+    row:SetScript("OnLeave", function() metaTooltip:Hide() end)
 
     metaRowPool[index] = row
     return row
@@ -476,20 +571,20 @@ local function PopulateContainer(list)
         row.icon:SetTexture(entry.icon)
         row.name:SetText(entry.name)
         row.desc:SetText(entry.description)
-        row.points:SetText(entry.pts > 0 and tostring(entry.pts) or "")
+        row.points:SetText(entry.pts > 0 and (entry.pts .. " pts") or "")
 
         if entry.completed then
             row.icon:SetDesaturated(false)
             row.check:Show()
-            row.name:SetTextColor(1, 1, 1)
-            row:SetBackdropColor(1, 1, 1, 1)
+            row.name:SetTextColor(0.72, 0.90, 0.65)
+            row:SetBackdropColor(0.07, 0.10, 0.07, 0.95)
             row.points:SetTextColor(1, 0.82, 0)
         else
             row.icon:SetDesaturated(true)
             row.check:Hide()
-            row.name:SetTextColor(0.6, 0.6, 0.6)
-            row:SetBackdropColor(0.5, 0.5, 0.5, 1)
-            row.points:SetTextColor(0.5, 0.5, 0.5)
+            row.name:SetTextColor(1, 0.82, 0.35)
+            row:SetBackdropColor(0.075, 0.07, 0.06, 0.95)
+            row.points:SetTextColor(0.55, 0.78, 0.95)
         end
 
         row:ClearAllPoints()
@@ -502,87 +597,7 @@ local function PopulateContainer(list)
     end
 end
 
-local function RefreshScrollBox()
-    if inLayoutUpdate then return end
-    inLayoutUpdate = true
-    if AchievementFrameAchievements and AchievementFrameAchievements.ScrollBox then
-        AchievementFrameAchievements.ScrollBox:FullUpdate(ScrollBoxConstants.UpdateImmediately)
-    end
-    inLayoutUpdate = false
-end
-
--- Pin the achievement button's background/glow textures to the original
--- height so expanding the button doesn't stretch them.
-local TEXTURES_TO_PIN = { "Background", "Glow", "Highlight" }
-
-local function PinTextures(button, origH)
-    for _, key in ipairs(TEXTURES_TO_PIN) do
-        local tex = button[key]
-        if tex and tex.SetHeight then
-            if not button["MAL_Orig_" .. key] then
-                button["MAL_Orig_" .. key] = true  -- mark that we changed it
-            end
-            tex:ClearAllPoints()
-            tex:SetPoint("TOPLEFT", button, "TOPLEFT", 0, 0)
-            tex:SetPoint("TOPRIGHT", button, "TOPRIGHT", 0, 0)
-            tex:SetHeight(origH)
-        end
-    end
-end
-
-local function UnpinTextures(button)
-    for _, key in ipairs(TEXTURES_TO_PIN) do
-        if button["MAL_Orig_" .. key] then
-            local tex = button[key]
-            if tex then
-                tex:ClearAllPoints()
-                tex:SetAllPoints(button)
-            end
-            button["MAL_Orig_" .. key] = nil
-        end
-    end
-end
-
--- Expand a button and attach the container inside its extra space.
-local function AttachToButton(button)
-    local origH = button.MAL_OrigHeight
-    if not origH then return end
-
-    local c = metaContainer
-    if not c then return end
-
-    -- Total height: original content + container
-    button:SetHeight(origH + cachedContainerH + 2)
-
-    -- Pin original textures to their natural height
-    PinTextures(button, origH)
-
-    -- Parent container to button, place in extra space below content
-    c:SetParent(button)
-    c:SetFrameLevel(button:GetFrameLevel() + 10)
-    c:ClearAllPoints()
-    c:SetPoint("TOPLEFT", button, "TOPLEFT", 0, -(origH + 1))
-    c:SetPoint("TOPRIGHT", button, "TOPRIGHT", 0, -(origH + 1))
-    c:SetHeight(cachedContainerH)
-    c:Show()
-
-    activeButton = button
-end
-
-local function RestoreButton(button)
-    if not button then return end
-    if button.MAL_OrigHeight then
-        -- Only restore height if the button isn't collapsed; Blizzard's
-        -- Collapse already set the correct collapsed height.
-        if not button.collapsed then
-            button:SetHeight(button.MAL_OrigHeight)
-        end
-        button.MAL_OrigHeight = nil
-    end
-    UnpinTextures(button)
-end
-
-local function ShowInlineMetaRows(button, achID)
+local function ShowMetaRows(achID)
     local metas = GetMetasForChain(achID)
     if #metas == 0 then return end
 
@@ -601,117 +616,77 @@ local function ShowInlineMetaRows(button, achID)
     table.sort(list, function(a, b) return a.name < b.name end)
 
     CreateMetaContainer()
-    cachedContainerH = PADDING + #list * (MINI_ACH_HEIGHT + PADDING)
+    local cachedContainerH = PADDING + #list * (MINI_ACH_HEIGHT + PADDING)
 
     PopulateContainer(list)
 
-    -- Save the button's natural height before expanding
-    if not button.MAL_OrigHeight then
-        button.MAL_OrigHeight = button:GetHeight()
-    end
-
-    AttachToButton(button)
-
+    metaContainer:SetHeight(cachedContainerH)
+    panelContentHeight = cachedContainerH + 8
+    local _, childName = GetAchievementInfo(achID)
+    metaPanel.subtitle:SetText("Required for · " .. (childName or ("Achievement #" .. achID)))
+    metaPanel.footer:SetText(format("%d meta-achievement%s · Click to open", #list, #list == 1 and "" or "s"))
+    LayoutMetaPanel()
+    metaScroll:SetVerticalScroll(0)
     activeAchID = achID
-    containerVisible = true
-    RefreshScrollBox()
+    metaPanel:Show()
 end
 
-local function HideInlineMetaRows()
-    if metaContainer then metaContainer:Hide() end
-    RestoreButton(activeButton)
-    activeButton = nil
-    activeAchID = nil
-    containerVisible = false
-    cachedContainerH = 0
-    RefreshScrollBox()
-end
-
-local function HookAchievementUI()
-    if not AchievementTemplateMixin then return end
-
-    -- Hide cards when a different achievement is selected (clicked/expanded).
-    -- This is safer than detecting it in Init, which fires for every recycled
-    -- button during scroll and would falsely dismiss the container.
-    if AchievementTemplateMixin.Expand then
-        hooksecurefunc(AchievementTemplateMixin, "Expand", function(button)
-            if containerVisible and activeAchID and activeAchID ~= button.id then
-                HideInlineMetaRows()
-            end
-        end)
+RefreshLookupUI = function()
+    for button, btn in pairs(requiredButtons) do
+        btn:SetShown(not button.collapsed and #GetMetasForChain(button.id) > 0)
     end
-
-    hooksecurefunc(AchievementTemplateMixin, "Init", function(button, elementData)
-        local achID = button.id
-
-        -- If this recycled button previously held our expanded rows
-        -- for a different achievement, restore it
-        if button.MAL_OrigHeight and not (containerVisible and activeAchID == achID) then
-            RestoreButton(button)
-            if activeButton == button then
-                activeButton = nil
-            end
+    if metaPanel and metaPanel:IsShown() and activeAchID then
+        if #GetMetasForChain(activeAchID) > 0 then
+            ShowMetaRows(activeAchID)
+        else
+            metaPanel:Hide()
         end
+    end
+end
 
-        -- Create the "Required for" button once per frame
-        if not button.MAL_RequiredForBtn then
-            local btn = CreateFrame("Button", nil, button, "UIPanelButtonTemplate")
+local uiHooked = false
+local function HookAchievementUI()
+    if uiHooked or not AchievementTemplateMixin then return end
+    uiHooked = true
+
+    hooksecurefunc(AchievementTemplateMixin, "Init", function(button)
+        local achID = button.id
+        local btn = requiredButtons[button]
+        if not btn then
+            btn = CreateFrame("Button", nil, button, "UIPanelButtonTemplate")
             btn:SetSize(80, 18)
             btn:SetText("Required for")
             btn:GetFontString():SetFont(btn:GetFontString():GetFont(), 10)
-            -- Raise frame level above the Track checkbox so clicks register
-            btn:SetFrameLevel(button:GetFrameLevel() + 5)
             btn:SetScript("OnClick", function(self)
-                local parent = self:GetParent()
-                local wasShowing = containerVisible and activeAchID == parent.id
-                HideInlineMetaRows()
-                if not wasShowing then
-                    ShowInlineMetaRows(parent, parent.id)
+                local id = self:GetParent().id
+                if metaPanel and metaPanel:IsShown() and activeAchID == id then
+                    metaPanel:Hide()
+                else
+                    ShowMetaRows(id)
                 end
             end)
-            button.MAL_RequiredForBtn = btn
+            requiredButtons[button] = btn
         end
-
-        -- Place at bottom-left of the achievement content
-        local naturalH = button.MAL_OrigHeight or button:GetHeight()
-        button.MAL_RequiredForBtn:ClearAllPoints()
-        button.MAL_RequiredForBtn:SetPoint("TOPLEFT", button, "TOPLEFT", 56, -(naturalH - 5 - 18))
-        button.MAL_RequiredForBtn:SetFrameLevel(button:GetFrameLevel() + 5)
-
-        local hasMetas = #GetMetasForChain(achID) > 0
-        button.MAL_RequiredForBtn:SetShown(not button.collapsed and hasMetas)
-
-        -- Re-attach container when ScrollBox recycles a button for our active achievement
-        if containerVisible and activeAchID == achID and not button.collapsed then
-            if not button.MAL_OrigHeight then
-                button.MAL_OrigHeight = button:GetHeight()
-            end
-            -- Detach from old button if it was a different frame
-            if activeButton and activeButton ~= button then
-                RestoreButton(activeButton)
-            end
-            AttachToButton(button)
+        btn:ClearAllPoints()
+        btn:SetPoint("BOTTOMLEFT", button, "BOTTOMLEFT", 56, 5)
+        btn:SetFrameLevel(button:GetFrameLevel() + 5)
+        btn:SetShown(not button.collapsed and #GetMetasForChain(achID) > 0)
+        if metaPanel and activeAchID and not button.collapsed and activeAchID ~= achID then
+            metaPanel:Hide()
         end
     end)
-
-    if AchievementTemplateMixin.Collapse then
-        hooksecurefunc(AchievementTemplateMixin, "Collapse", function(button)
-            if activeAchID == button.id then
-                HideInlineMetaRows()
-            end
-        end)
-    end
 end
 
--- Wait for AchievementFrame to load (it's load-on-demand)
 local loader = CreateFrame("Frame")
 loader:RegisterEvent("ADDON_LOADED")
-loader:SetScript("OnEvent", function(self, _, addon)
-    if addon == "Blizzard_AchievementUI" then
+loader:RegisterEvent("PLAYER_LOGIN")
+loader:SetScript("OnEvent", function(self, event, addon)
+    if event == "PLAYER_LOGIN" then
+        DoGenData(true)
+        self:UnregisterEvent("PLAYER_LOGIN")
+    elseif addon == "Blizzard_AchievementUI" then
         HookAchievementUI()
         self:UnregisterEvent("ADDON_LOADED")
     end
 end)
-if AchievementTemplateMixin then
-    HookAchievementUI()
-end
+HookAchievementUI()
